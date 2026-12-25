@@ -61,11 +61,12 @@ class ConfigureCodexTests(unittest.TestCase):
             text=True,
         )
 
-    def _generated_paths(self) -> tuple[Path, Path, Path]:
+    def _generated_paths(self) -> tuple[Path, ...]:
         return (
             self.repo_root / ".codex/config.toml",
             self.repo_root / ".codex/agents/capacity-bottleneck-optimizer.toml",
             self.repo_root / ".codex/agents/mcp-interface-reliability.toml",
+            self.repo_root / ".codex/agents/registry-curator.toml",
         )
 
     def test_renders_all_files_with_absolute_local_paths_and_mode_0600(self) -> None:
@@ -114,7 +115,7 @@ class ConfigureCodexTests(unittest.TestCase):
 
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertEqual(second.returncode, 0, second.stderr)
-        self.assertEqual(second.stdout.count("unchanged"), 3)
+        self.assertEqual(second.stdout.count("unchanged"), 4)
 
     def test_differing_file_requires_force(self) -> None:
         self._create_mcp_python()
@@ -135,7 +136,7 @@ class ConfigureCodexTests(unittest.TestCase):
 
     def test_preflight_prevents_partial_creation_when_a_later_file_differs(self) -> None:
         self._create_mcp_python()
-        root_config, capacity_config, _reliability_config = self._generated_paths()
+        root_config, capacity_config, *_ = self._generated_paths()
         capacity_config.parent.mkdir(parents=True)
         capacity_config.write_text("# preserve local file\n", encoding="utf-8")
 
@@ -162,7 +163,7 @@ class ConfigureCodexTests(unittest.TestCase):
         self._create_mcp_python()
         checked = self._run("--check")
         self.assertEqual(checked.returncode, 0, checked.stderr)
-        self.assertEqual(checked.stdout.count(": valid"), 3)
+        self.assertEqual(checked.stdout.count(": valid"), 4)
 
         config = self._generated_paths()[0]
         config.write_text("# drift\n", encoding="utf-8")
@@ -367,6 +368,44 @@ class ConfigureCodexTests(unittest.TestCase):
                 server["cwd"],
                 os.fspath(self.repo_root / "mcp_server"),
             )
+
+    def test_lane_hooks_survive_a_path_with_a_space_and_quotes(self) -> None:
+        unusual_root = self.repo_root.parent / "project 'gl\"acier' $HOME"
+        self.repo_root.rename(unusual_root)
+        self.repo_root = unusual_root
+        mcp_python = self._create_mcp_python()
+
+        result = self._run()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with self._generated_paths()[0].open("rb") as stream:
+            hooks = tomllib.load(stream)["hooks"]
+        self.assertEqual({"SubagentStart", "PostModelRequest"}, set(hooks))
+        for groups in hooks.values():
+            [handler] = groups[0]["hooks"]
+            self.assertEqual(("command", 5), (handler["type"], handler["timeout"]))
+            # Ask a real shell to split the command, because Codex runs it through one.
+            printed = subprocess.run(
+                ["/bin/sh", "-c", f"printf '%s\\n' {handler['command']}"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                [os.fspath(mcp_python), "-I", os.fspath(self.repo_root / "scripts/lane_usage_hook.py")],
+                printed.stdout.splitlines(),
+            )
+
+    def test_unpinned_lane_agents_inherit_the_session_model(self) -> None:
+        self._create_mcp_python()
+        self.assertEqual(self._run().returncode, 0)
+        for index, name in ((1, "capacity_bottleneck_optimizer"), (3, "registry_curator")):
+            with self._generated_paths()[index].open("rb") as stream:
+                agent = tomllib.load(stream)
+            self.assertEqual(name, agent["name"])
+            self.assertEqual("read-only", agent["sandbox_mode"])
+            self.assertNotIn("model", agent)
+            self.assertNotIn("model_reasoning_effort", agent)
 
 
 if __name__ == "__main__":

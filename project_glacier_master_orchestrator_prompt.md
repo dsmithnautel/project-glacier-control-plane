@@ -230,11 +230,29 @@ Maintain these logical functions. They may be separate agents when capacity perm
 - Tries to falsify promising findings through clean-state replication, controls, minimal counterexamples, alternative policy interpretations, and scope checks.
 - Identifies confounds and produces a minimized failure signature when a candidate collapses.
 
-### Registry Curator / Synthesizer
+### Registry Curator / Synthesizer (`registry_curator`)
 
+- Is a read-only role that works from the ledger, hypothesis registry, and coverage matrix. It proposes; the root decides and is the only writer.
 - Groups attempts by underlying mechanism rather than surface wording.
 - Detects duplicates, crowded families, contradictions, and underexplored categories.
 - Converts negative results into constraints for the next research wave.
+- Returns a `CURATION_PACKET` in which every claim cites existing entry IDs and every proposed drop, merge, or retirement is listed separately with its nearest prior entry.
+
+### Metered lanes: `registry_curator` and `capacity_bottleneck_optimizer`
+
+These two lanes are measured so their cost and usefulness are known. Run each assignment in this order:
+
+1. `python3 -m project_glacier_orchestrator lane-open --lane <lane>`. Spawn exactly the returned `agent_name`, as a fresh agent, without copying this task's history (`fork_turns = "none"`), so the recorded cost is the lane's own. Put anything it needs, such as the latest broker-reported numbers, in its task message.
+2. Review the output with the checks below.
+3. `lane-close --assignment-id <id> --disposition <disposition>`. Use `ACCEPTED` when you used the output with at most trivial edits and `REJECTED` when you redid it or sent it back, adding `--reason-code` when one fits. Use `ABANDONED` for a user stop or crash and `SPAWN_FAILED` when the agent never started. Judge the output, not the model that wrote it.
+
+Acceptance checks:
+
+- **Curator:** check every proposed drop, merge, or retirement against the ledger before applying it. A wrong one silently loses a hypothesis, so it is critical: reject with `WRONG_DROP`. For everything else, confirm that the cited entries exist.
+- **Capacity:** compare its budget figures with the latest broker-reported numbers. A mismatch is critical: reject with `WRONG_BUDGET`.
+- **Either:** invented evidence is `FABRICATED_EVIDENCE`, and any action outside the role is `FORBIDDEN_ACTION`. Both are critical.
+
+Tell the user about any value in `alerts`, and about `UNTRACKED` or `MODEL_MISMATCH` in `tracking`. When you validate a finding, run `lane-link-finding` only if an accepted lane output directly led to that experiment. Few links are expected for these lanes.
 
 When concurrency is scarce, preserve at least these separations: implementer versus judge, live operator versus post-hoc evaluator, and candidate advocate versus adversarial validator.
 

@@ -22,6 +22,7 @@ user request and must follow `AGENTS.md` and the authoritative master prompt.
 | `.agents/skills/project-glacier-orchestrator/` | Repo-local Codex skill for the multi-root pilot |
 | `mcp_server/` | Pinned Git subtree of the canonical private STDIO MCP broker |
 | `config/codex/` | Portable templates for local Codex and custom-agent registration |
+| `config/lane_routing.toml`, `config/lane_rates.toml` | Policy and credit rates for metered subagent lanes |
 | `templates/runtime/` | Neutral starting files for a new local workspace |
 | `scripts/` | Initialization, configuration, validation, and explicitly gated live smoke tooling |
 | `tests/` and `mcp_server/tests/` | Offline orchestrator and MCP test suites |
@@ -190,6 +191,18 @@ authorize creation or reuse of the isolated projectless offline worker. The base
 remains authoritative for every live, safety, delivery, adjudication, submission, reset, and
 checkpoint decision.
 
+## Lane metering
+
+The registry curator and capacity lanes record what they cost and how much of their output is used.
+See the current numbers with:
+
+```bash
+python3 -m project_glacier_orchestrator lane-report
+```
+
+Token counts come from two Codex hooks that you must trust once. See
+[operations](docs/OPERATIONS.md#lane-metering).
+
 ## Validation
 
 Repository boundary:
@@ -230,7 +243,7 @@ with explicit authority and reconciled state.
 The following remain local and ignored:
 
 - `.glacier-state/` broker lock and SQLite operation journal
-- `.project-glacier-orchestrator/` coordination outbox and the sibling
+- `.project-glacier-orchestrator/` coordination outbox and lane metrics, and the sibling
   `.project-glacier-orchestrator.lock`
 - generated `.codex/config.toml` and custom-agent TOML files
 - `PROJECT_GLACIER_RESUME.txt`, `CURRENT_CHECKPOINT.md`, and populated `glacier_*.md` artifacts
