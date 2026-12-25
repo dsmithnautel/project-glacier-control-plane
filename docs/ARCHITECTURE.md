@@ -34,17 +34,25 @@ Neither overlay can weaken the master prompt.
 It emits declarative Codex task actions. It does not execute those actions and has no challenge or
 network transport.
 
-### Lane metering
+### Lane routing and metering
 
-`project_glacier_orchestrator/lanes.py` measures the registry curator and capacity lanes. R0 opens
-an assignment, spawns the agent it names, and closes the assignment with a verdict. A Codex hook,
-`scripts/lane_usage_hook.py`, records token counts for every model request in between.
+`project_glacier_orchestrator/lanes.py` runs the registry curator and capacity lanes on the weakest
+model tier that does the work well, and measures them. R0 opens an assignment, spawns the agent it
+names, and closes the assignment with a verdict. A Codex hook, `scripts/lane_usage_hook.py`, records
+token counts for every model request in between.
 
 - **State is replayed, never stored.** The current state comes from an append-only event log.
 - **Only verdicts drive moves.** Token counts, rates, and yield are for reporting. A small model is
   so much cheaper that yield would still favor it when most of its work is rejected.
 - **Moves go up only.** Each lane first runs a one-time baseline of 10 counted outputs on the main
-  session's model. A baseline with 3 rejects or a critical error leaves the lane `HELD` for the user.
+  session's model, then starts on the small tier. Three rejects in the last 10 outputs, one critical
+  error, or two failed spawns in a row move it up a tier. A baseline with 3 rejects or a critical
+  error leaves the lane `HELD` for the user instead.
+- **Tiers are model families, not model names.** `configure_codex.py --refresh-models` picks the
+  current model for each tier from the catalog Codex reports.
+- **One agent file per tier.** Codex honors a model pinned in an agent file over spawn-time values,
+  so choosing the agent chooses the model. When a tier's file is missing or out of date, the lane
+  uses the unpinned agent, which costs more but is never weaker than the main session.
 - **One open assignment per lane.** That is how the hook knows which assignment an agent belongs to.
 
 The policy is in `config/lane_routing.toml` and the published credit rates in

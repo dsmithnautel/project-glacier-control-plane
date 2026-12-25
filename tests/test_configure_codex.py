@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import shutil
@@ -12,11 +13,36 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from project_glacier_orchestrator import lanes
 from scripts import configure_codex
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 CONFIGURE_SCRIPT = REPOSITORY_ROOT / "scripts/configure_codex.py"
-TEMPLATE_ROOT = REPOSITORY_ROOT / "config/codex"
+CONFIG_ROOT = REPOSITORY_ROOT / "config"
+
+
+def catalog_entry(slug: str, priority: int, **changes: object) -> dict[str, object]:
+    return {
+        "slug": slug,
+        "priority": priority,
+        "visibility": "list",
+        "upgrade": None,
+        "default_reasoning_level": "medium",
+        "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}],
+        **changes,
+    }
+
+
+# Shaped like the catalog Codex published on 2026-12-23.
+CATALOG = (
+    catalog_entry("gpt-6.3-astra", 1),
+    catalog_entry("gpt-6.2-sol", 2),
+    catalog_entry("gpt-6.1-terra", 4),
+    catalog_entry("gpt-6.1-sol", 5),
+    catalog_entry("gpt-6-luna", 8),
+    catalog_entry("gpt-5.6-luna", 11, upgrade={"model": "gpt-6-luna"}),
+    catalog_entry("gpt-secret-luna", 0, visibility="hide"),
+)
 
 
 class ConfigureCodexTests(unittest.TestCase):
@@ -25,7 +51,8 @@ class ConfigureCodexTests(unittest.TestCase):
         self.addCleanup(self.temporary_directory.cleanup)
         self.repo_root = Path(self.temporary_directory.name) / "project-glacier"
         self.repo_root.mkdir()
-        shutil.copytree(TEMPLATE_ROOT, self.repo_root / "config/codex")
+        shutil.copytree(CONFIG_ROOT, self.repo_root / "config")
+        self.path = os.environ["PATH"]
 
     def _create_mcp_python(self) -> Path:
         python = self.repo_root / "mcp_server/.venv/bin/python"
@@ -59,7 +86,28 @@ class ConfigureCodexTests(unittest.TestCase):
             check=False,
             capture_output=True,
             text=True,
+            env={**os.environ, "PATH": self.path},
         )
+
+    def _install_codex(self, *entries: dict[str, object], script: str | None = None) -> None:
+        """Put a fake ``codex`` first on PATH that prints this catalog."""
+
+        directory = self.repo_root.parent / "bin"
+        directory.mkdir(exist_ok=True)
+        (directory / "catalog.json").write_text(json.dumps({"models": entries}), encoding="utf-8")
+        body = script or (
+            "test \"$*\" = 'debug models' || exit 9\n"
+            # Codex must start in an empty directory, away from this project's hooks and MCP server.
+            "test -z \"$(ls -A)\" || exit 8\n"
+            f"cat {shlex.quote(os.fspath(directory / 'catalog.json'))}\n"
+        )
+        (directory / "codex").write_text(f"#!/bin/sh\n{body}", encoding="utf-8")
+        (directory / "codex").chmod(0o700)
+        self.path = f"{directory}{os.pathsep}{os.environ['PATH']}"
+
+    def _agent(self, name: str) -> dict[str, object]:
+        with (self.repo_root / ".codex/agents" / f"{name}.toml").open("rb") as stream:
+            return tomllib.load(stream)
 
     def _generated_paths(self) -> tuple[Path, ...]:
         return (
@@ -406,6 +454,131 @@ class ConfigureCodexTests(unittest.TestCase):
             self.assertEqual("read-only", agent["sandbox_mode"])
             self.assertNotIn("model", agent)
             self.assertNotIn("model_reasoning_effort", agent)
+
+    def test_refresh_renders_one_pinned_agent_per_tier_from_one_template(self) -> None:
+        self._create_mcp_python()
+        self.assertEqual(self._run().returncode, 0)
+        base_bytes = [path.read_bytes() for path in self._generated_paths()]
+        self._install_codex(*CATALOG)
+
+        result = self._run("--refresh-models")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for lane in ("registry-curator", "capacity-bottleneck-optimizer"):
+            base = self._agent(lane)
+            for tier, model in (("small", "gpt-6-luna"), ("medium", "gpt-6.1-terra"), ("large", "gpt-6.2-sol")):
+                agent = self._agent(f"{lane}-{tier}")
+                self.assertEqual((model, "high"), (agent.pop("model"), agent.pop("model_reasoning_effort")))
+                self.assertEqual(f"{base['name']}_{tier}", agent.pop("name"))
+                self.assertEqual({key: value for key, value in base.items() if key != "name"}, agent)
+        # The unpinned files do not change, so upgrading an existing workspace needs no --force.
+        self.assertEqual(base_bytes, [path.read_bytes() for path in self._generated_paths()])
+        saved = self.repo_root / ".project-glacier-orchestrator/lane-models.json"
+        self.assertEqual(0o600, stat.S_IMODE(saved.stat().st_mode))
+
+        # Later runs use the saved result and never call Codex.
+        self._install_codex(script="exit 7\n")
+        self.assertEqual(self._run().stdout.count("unchanged"), 10)
+        self.assertEqual(self._run("--check").stdout.count(": valid"), 10)
+
+    def test_refresh_replaces_tier_agents_but_protects_every_other_file(self) -> None:
+        self._create_mcp_python()
+        self._install_codex(*CATALOG)
+        self.assertEqual(self._run("--refresh-models").returncode, 0)
+        saved = self.repo_root / ".project-glacier-orchestrator/lane-models.json"
+        before = saved.read_bytes()
+
+        self._install_codex(*CATALOG, catalog_entry("gpt-7-luna", 3))
+        self._generated_paths()[3].write_text("# local difference\n", encoding="utf-8")
+        refused = self._run("--refresh-models")
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("refusing to overwrite differing file", refused.stderr)
+        self.assertEqual("gpt-6-luna", self._agent("registry-curator-small")["model"])
+        self.assertEqual(before, saved.read_bytes())
+
+        self.assertEqual(self._run("--force").returncode, 0)
+        self.assertEqual(self._run("--refresh-models").returncode, 0)
+        self.assertEqual("gpt-7-luna", self._agent("registry-curator-small")["model"])
+
+        # Without a refresh, a hand-edited tier agent gets the same protection as any other file.
+        (self.repo_root / ".codex/agents/registry-curator-small.toml").write_text("# mine\n", encoding="utf-8")
+        self.assertEqual(self._run().returncode, 2)
+
+    def test_refresh_failures_change_nothing(self) -> None:
+        self._create_mcp_python()
+        for script, message in (
+            ("exit 3\n", "failed with exit code 3"),
+            ("echo nonsense\n", "did not return valid JSON"),
+            ("echo '[]'\n", "LANE_CATALOG_INVALID"),
+        ):
+            with self.subTest(script=script):
+                self._install_codex(script=script)
+                result = self._run("--refresh-models")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(message, result.stderr)
+        self.path = os.fspath(self.repo_root.parent / "empty")
+        self.assertIn("Codex is not on PATH", self._run("--refresh-models").stderr)
+        self.assertIn("cannot be used together", self._run("--check", "--refresh-models").stderr)
+        self.assertFalse((self.repo_root / ".codex").exists())
+        self.assertFalse((self.repo_root / ".project-glacier-orchestrator").exists())
+
+    def test_unmatched_tiers_warn_and_render_no_agent(self) -> None:
+        self._create_mcp_python()
+        self._install_codex(catalog_entry("gpt-6.1-terra", 4))
+        result = self._run("--refresh-models")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("no model for the small tier; using gpt-6.1-terra from medium", result.stdout)
+        self.assertIn("no model for the large tier; its lanes use the unpinned agent", result.stdout)
+        self.assertEqual("gpt-6.1-terra", self._agent("registry-curator-small")["model"])
+        self.assertFalse((self.repo_root / ".codex/agents/registry-curator-large.toml").exists())
+
+    def test_damaged_saved_models_are_reported(self) -> None:
+        self._create_mcp_python()
+        saved = self.repo_root / ".project-glacier-orchestrator/lane-models.json"
+        saved.parent.mkdir(mode=0o700)
+        injected = lanes.TierModel('x"\nsandbox_mode = "danger-full-access', "high", "small")
+        for contents in (b"{}", b"[", lanes.tier_models_json(dict.fromkeys(lanes.TIER_NAMES, injected))):
+            saved.write_bytes(contents)
+            result = self._run()
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("LANE_MODELS_INVALID", result.stderr)
+
+
+class ResolveTiersTests(unittest.TestCase):
+    def resolve(self, *entries: object) -> dict[str, tuple[str, str] | None]:
+        tiers = lanes.resolve_tiers({"models": list(entries)}, lanes.load_routing_config(REPOSITORY_ROOT))
+        return {name: item and (item.model, item.reasoning_effort) for name, item in tiers.items()}
+
+    def test_picks_the_newest_listed_model_in_each_family(self) -> None:
+        expected = {
+            "small": ("gpt-6-luna", "high"),
+            "medium": ("gpt-6.1-terra", "high"),
+            "large": ("gpt-6.2-sol", "high"),
+        }
+        self.assertEqual(expected, self.resolve(*CATALOG))
+        self.assertEqual(expected, self.resolve(*reversed(CATALOG)))
+        outgoing = catalog_entry("gpt-5.9-luna", 0, upgrade={"model": "gpt-6-luna"})
+        self.assertEqual(expected, self.resolve(outgoing, *CATALOG))
+
+    def test_missing_family_falls_upward_and_never_downward(self) -> None:
+        sol, luna = catalog_entry("gpt-6.2-sol", 2), catalog_entry("gpt-6-luna", 8)
+        self.assertEqual(dict.fromkeys(lanes.TIER_NAMES, ("gpt-6.2-sol", "high")), self.resolve(sol))
+        self.assertEqual({"small": ("gpt-6-luna", "high"), "medium": None, "large": None}, self.resolve(luna))
+        self.assertEqual(dict.fromkeys(lanes.TIER_NAMES), self.resolve(catalog_entry("gpt-6.3-astra", 1)))
+
+    def test_unsupported_effort_uses_the_model_default(self) -> None:
+        entry = catalog_entry("gpt-6-luna", 8, supported_reasoning_levels=[{"effort": "low"}])
+        self.assertEqual(("gpt-6-luna", "medium"), self.resolve(entry)["small"])
+
+    def test_malformed_entries_are_skipped(self) -> None:
+        bad = (
+            None,
+            {},
+            {**catalog_entry("gpt-9-luna", 1), "priority": "1"},
+            catalog_entry('x"-luna', 1),
+            catalog_entry("gpt-9-luna", 1, default_reasoning_level=None),
+        )
+        self.assertEqual(("gpt-6-luna", "high"), self.resolve(*bad, catalog_entry("gpt-6-luna", 8))["small"])
 
 
 if __name__ == "__main__":
