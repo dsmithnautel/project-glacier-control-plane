@@ -56,7 +56,7 @@ For multi-root pilot mode, the user must explicitly request the mode and explici
 creation or reuse of the projectless worker. R0 then follows the repo-local skill and protocol
 overlay. No ordinary request should create a second task.
 
-## Lane metering
+## Lane routing and metering
 
 After upgrading an existing workspace, review the difference, run
 `python3 scripts/configure_codex.py --force`, trust the two new hooks when Codex asks, and start a
@@ -66,12 +66,24 @@ new task. Codex skips untrusted hooks without saying so.
 python3 -m project_glacier_orchestrator lane-report
 ```
 
+To let lanes use smaller models, resolve the tiers from the models your Codex offers, then start a
+new task. Repeat this when new models are released:
+
+```bash
+python3 scripts/configure_codex.py --refresh-models
+```
+
+This replaces only the generated tier agents. Plain runs and `--check` reuse the saved result.
+
 The report shows each lane's state, its accepted and rejected outputs, tokens, credits per accepted
 output, and every move with its reason. `spend_by_agent` covers all agents, including the root.
 
-To send a lane back to the main session's model, or to rerun its baseline, the user must ask for it:
+A lane never moves down by itself. A lane that is right 90% of the time will still probably move up
+within 100 outputs. If the report shows a move that looks like bad luck, the user can ask to undo it,
+to pin the lane to the main session's model, or to rerun its baseline:
 
 ```bash
+python3 -m project_glacier_orchestrator lane-set --lane registry_curator --tier small --user-authorized
 python3 -m project_glacier_orchestrator lane-set --lane registry_curator --tier main --user-authorized
 python3 -m project_glacier_orchestrator lane-set --lane registry_curator --tier baseline --user-authorized
 ```
@@ -84,6 +96,23 @@ No token counts arrived for that output. The usual cause is that the hooks are n
 or that the running task started before they were added. Trust them and start a new task. If it
 continues, confirm that the agent spawned was exactly the one `lane-open` named. Verdicts still count
 while tracking is off; only cost is missing.
+
+### Lane warns `LANE_CONFIG_STALE` or `TIER_UNRESOLVED`
+
+The lane is safe but runs on the main session's model. `LANE_CONFIG_STALE` means the tier's agent file
+is missing or does not match the saved models: run `configure_codex.py --refresh-models` and start a
+new task. `TIER_UNRESOLVED` means Codex offers no model in that tier's families or above: update
+`families` in `config/lane_routing.toml`.
+
+### Lane output is `MODEL_MISMATCH`
+
+The agent ran on a different model than `lane-open` expected. The running task usually predates the
+last refresh, so start a new one.
+
+### Lane reports `TOP_TIER_FAILING`
+
+The strongest tier is failing too, and nothing moves automatically. The lane's prompt or inputs are
+the likely problem. The top model family is left out on purpose because of its cost.
 
 ### Lane is `HELD`
 

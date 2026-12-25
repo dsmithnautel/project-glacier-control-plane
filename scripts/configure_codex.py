@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import json
 import os
 import re
 import secrets
@@ -17,11 +18,27 @@ import shlex
 import stat
 import subprocess
 import sys
+import tempfile
 import tomllib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
+
+# Running this file directly puts scripts/ on the import path, not the repository.
+sys.path.insert(0, os.fspath(Path(__file__).resolve().parents[1]))
+
+from project_glacier_orchestrator.errors import OrchestratorError  # noqa: E402
+from project_glacier_orchestrator.lanes import (  # noqa: E402
+    MODELS_NAME,
+    STATE_DIRECTORY,
+    TierModel,
+    agent_file,
+    load_routing_config,
+    load_tier_models,
+    resolve_tiers,
+    tier_models_json,
+)
 
 
 class ConfigurationError(RuntimeError):
@@ -34,6 +51,9 @@ class RenderSpec:
 
     template: Path
     destination: Path
+    # Set only for a lane agent that is pinned to one tier's model.
+    tier: str | None = None
+    tier_model: TierModel | None = None
 
 
 RENDER_SPECS: Final[tuple[RenderSpec, ...]] = (
@@ -61,6 +81,9 @@ DIRECTORY_MODE: Final[int] = 0o700
 IMPORT_PROBE_MARKER: Final[bytes] = b"PROJECT_GLACIER_MCP_IMPORT_OK\n"
 IMPORT_PROBE_TIMEOUT_SECONDS: Final[int] = 15
 MAX_TEMPLATE_BYTES: Final[int] = 1024 * 1024
+MODEL_CATALOG_COMMAND: Final[tuple[str, ...]] = ("codex", "debug", "models")
+MODEL_CATALOG_TIMEOUT_SECONDS: Final[int] = 60
+MAX_MODEL_CATALOG_BYTES: Final[int] = 16 * 1024 * 1024
 
 
 def _absolute_without_resolving(path: Path) -> Path:
@@ -144,24 +167,111 @@ def _render_template(
     template_path: Path,
     template: str,
     replacements: dict[str, Path | str],
+    toml_fragments: dict[str, str],
 ) -> bytes:
-    """Render one UTF-8 template and reject unresolved placeholder tokens."""
+    """Render one UTF-8 template and reject unresolved placeholder tokens.
 
-    unresolved = sorted(set(TOKEN_PATTERN.findall(template)) - replacements.keys())
+    ``replacements`` are escaped for a TOML string. ``toml_fragments`` are inserted as written, so
+    they may hold only text this program built from validated values.
+    """
+
+    known = replacements.keys() | toml_fragments.keys()
+    unresolved = sorted(set(TOKEN_PATTERN.findall(template)) - known)
     if unresolved:
         raise ConfigurationError(
             f"unresolved token(s) in {template_path}: {', '.join(unresolved)}"
         )
 
-    rendered = TOKEN_PATTERN.sub(
-        lambda match: _toml_string_contents(replacements[match.group(0)]),
-        template,
-    )
+    def expand(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if token in toml_fragments:
+            return toml_fragments[token]
+        return _toml_string_contents(replacements[token])
+
+    rendered = TOKEN_PATTERN.sub(expand, template)
     try:
         tomllib.loads(rendered)
     except tomllib.TOMLDecodeError as exc:
         raise ConfigurationError(f"rendered template is invalid TOML: {template_path}") from exc
     return rendered.encode("utf-8")
+
+
+def _lane_fragments(spec: RenderSpec) -> dict[str, str]:
+    """Return the text that differs between a lane's unpinned agent and its tier agents."""
+
+    if spec.tier is None or spec.tier_model is None:
+        return {"{{LANE_SUFFIX}}": "", "{{LANE_MODEL_LINES}}": ""}
+    return {
+        "{{LANE_SUFFIX}}": f"_{spec.tier}",
+        "{{LANE_MODEL_LINES}}": (
+            f'model = "{spec.tier_model.model}"\n'
+            f'model_reasoning_effort = "{spec.tier_model.reasoning_effort}"\n'
+        ),
+    }
+
+
+def _query_model_catalog() -> object:
+    """Ask the installed Codex which models it offers."""
+
+    command = " ".join(MODEL_CATALOG_COMMAND)
+    try:
+        # An empty directory keeps Codex from loading this project's hooks or MCP registration.
+        with tempfile.TemporaryDirectory() as neutral_directory:
+            result = subprocess.run(
+                MODEL_CATALOG_COMMAND,
+                check=False,
+                cwd=neutral_directory,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=MODEL_CATALOG_TIMEOUT_SECONDS,
+            )
+    except FileNotFoundError:
+        raise ConfigurationError("Codex is not on PATH; install it before --refresh-models") from None
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ConfigurationError(f"`{command}` could not run") from exc
+    if result.returncode != 0:
+        raise ConfigurationError(f"`{command}` failed with exit code {result.returncode}")
+    if len(result.stdout) > MAX_MODEL_CATALOG_BYTES:
+        raise ConfigurationError(f"`{command}` returned too much output")
+    try:
+        return json.loads(result.stdout)
+    except ValueError as exc:
+        raise ConfigurationError(f"`{command}` did not return valid JSON") from exc
+
+
+def _lane_tiers(repo_root: Path, *, refresh: bool) -> dict[str, TierModel | None]:
+    """Resolve tier models from Codex, or reuse the saved result so plain runs stay deterministic."""
+
+    saved = repo_root / STATE_DIRECTORY / MODELS_NAME
+    try:
+        if refresh:
+            return resolve_tiers(_query_model_catalog(), load_routing_config(repo_root))
+        if not os.path.lexists(saved):
+            return {}
+        return load_tier_models(repo_root)
+    except OrchestratorError as exc:
+        raise ConfigurationError(f"{exc.message} ({exc.code})") from exc
+
+
+def _render_specs(repo_root: Path, tiers: dict[str, TierModel | None]) -> tuple[RenderSpec, ...]:
+    """Return the fixed files plus one agent per lane and resolved tier."""
+
+    if not tiers:
+        return RENDER_SPECS
+    try:
+        lanes = load_routing_config(repo_root).lanes
+    except OrchestratorError as exc:
+        raise ConfigurationError(f"{exc.message} ({exc.code})") from exc
+    templates = {spec.destination: spec.template for spec in RENDER_SPECS}
+    missing = [lane for lane in lanes if agent_file(lane) not in templates]
+    if missing:
+        raise ConfigurationError(f"no agent template for lane(s): {', '.join(missing)}")
+    return RENDER_SPECS + tuple(
+        RenderSpec(templates[agent_file(lane)], agent_file(lane, tier), tier, model)
+        for lane in lanes
+        for tier, model in tiers.items()
+        if model is not None
+    )
 
 
 def _validate_mcp_environment(mcp_bin_fd: int, mcp_python: Path) -> None:
@@ -631,11 +741,18 @@ def configure(
     *,
     check: bool = False,
     force: bool = False,
+    refresh_models: bool = False,
 ) -> list[tuple[Path, str]]:
-    """Render or validate all repository-local Codex configuration files."""
+    """Render or validate all repository-local Codex configuration files.
+
+    ``refresh_models`` may replace differing tier agents without ``force``, because a new model is
+    the expected difference there. Every other file keeps the normal overwrite rule.
+    """
 
     if check and force:
         raise ConfigurationError("--check and --force cannot be used together")
+    if check and refresh_models:
+        raise ConfigurationError("--check and --refresh-models cannot be used together")
 
     repo_root = discover_repo_root(repo_root)
     mcp_root = repo_root / "mcp_server"
@@ -681,6 +798,7 @@ def configure(
                 (os.fspath(mcp_python), "-I", os.fspath(repo_root / "scripts/lane_usage_hook.py"))
             ),
         }
+        tiers = _lane_tiers(repo_root, refresh=refresh_models)
         rendered = [
             (
                 spec,
@@ -688,9 +806,10 @@ def configure(
                     spec.template,
                     _read_template(root_fd, spec.template),
                     replacements,
+                    _lane_fragments(spec),
                 ),
             )
-            for spec in RENDER_SPECS
+            for spec in _render_specs(repo_root, tiers)
         ]
 
         for spec, contents in rendered:
@@ -705,8 +824,17 @@ def configure(
                 spec,
                 contents,
                 check=check,
-                force=force,
+                force=force or (refresh_models and spec.tier is not None),
             )
+
+        if refresh_models:
+            state_fd = _open_parent_directory(root_fd, Path(STATE_DIRECTORY), create=True)
+            assert state_fd is not None
+            try:
+                _atomic_write(state_fd, MODELS_NAME, tier_models_json(tiers))
+            finally:
+                os.close(state_fd)
+            outcomes.append((Path(STATE_DIRECTORY) / MODELS_NAME, "refreshed"))
 
         for spec, contents in rendered:
             _verify_root_path(repo_root, root_fd)
@@ -720,7 +848,7 @@ def configure(
                 spec,
                 contents,
                 check=check,
-                force=force,
+                force=force or (refresh_models and spec.tier is not None),
             )
             outcomes.append((spec.destination, outcome))
         _verify_root_path(repo_root, root_fd)
@@ -755,6 +883,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="replace differing generated files after symlink-safety checks",
     )
+    parser.add_argument(
+        "--refresh-models",
+        action="store_true",
+        help="ask Codex which models exist, then resolve and render the lane tier agents",
+    )
     return parser
 
 
@@ -767,7 +900,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             repo_root,
             check=args.check,
             force=args.force,
+            refresh_models=args.refresh_models,
         )
+        tiers = _lane_tiers(repo_root, refresh=False)
     except ConfigurationError as exc:
         print(f"configure_codex: {exc}", file=sys.stderr)
         return 2
@@ -776,6 +911,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"Codex configuration {action} for {repo_root}")
     for path, outcome in outcomes:
         print(f"  {path}: {outcome}")
+    if not tiers:
+        print("  lane tiers: not resolved yet; run --refresh-models to let lanes use smaller models")
+    for tier, model in tiers.items():
+        if model is None:
+            print(f"  WARNING: no model for the {tier} tier; its lanes use the unpinned agent")
+        elif model.resolved_from != tier:
+            print(f"  WARNING: no model for the {tier} tier; using {model.model} from {model.resolved_from}")
+        else:
+            print(f"  {tier} tier: {model.model} ({model.reasoning_effort})")
     return 0
 
 

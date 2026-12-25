@@ -1,4 +1,4 @@
-"""Lane metering: what each low-stakes subagent lane costs and how much of its output is used.
+"""Lane routing and metering for low-stakes subagents: which model tier runs, and what it yields.
 
 A lane's state is never stored. It is replayed from the append-only ``events`` table, so there is
 no "current tier" field that can drift. Routing decisions read dispositions only. Tokens, rates,
@@ -9,6 +9,7 @@ This module is local bookkeeping. It never calls Codex, Glacier, a subprocess, o
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import secrets
@@ -17,7 +18,7 @@ import stat
 import tomllib
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
@@ -27,6 +28,8 @@ from .errors import OrchestratorError
 
 STATE_DIRECTORY: Final = ".project-glacier-orchestrator"
 DATABASE_NAME: Final = "lane-metrics.sqlite3"
+MODELS_NAME: Final = "lane-models.json"
+AGENTS_DIRECTORY: Final = Path(".codex/agents")
 ROUTING_CONFIG: Final = Path("config/lane_routing.toml")
 RATES_CONFIG: Final = Path("config/lane_rates.toml")
 SCHEMA_VERSION: Final = 1
@@ -38,7 +41,7 @@ BASELINE: Final = "BASELINE"
 HELD: Final = "HELD"
 MAIN: Final = "main"
 TIER_NAMES: Final = ("small", "medium", "large")
-SETTABLE_STATES: Final = {"baseline": BASELINE, "main": MAIN}
+SETTABLE_STATES: Final = {"baseline": BASELINE, **{name: name for name in TIER_NAMES}, "main": MAIN}
 
 ACCEPTED: Final = "ACCEPTED"
 REJECTED: Final = "REJECTED"
@@ -245,6 +248,121 @@ def load_rates(root: Path) -> dict[str, Rate]:
     return {model: Rate(**entry) for model, entry in rates.items()}
 
 
+# --- Tier models ---------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TierModel:
+    model: str
+    reasoning_effort: str
+    # The tier whose family matched. It differs from the requested tier after falling upward.
+    resolved_from: str
+
+
+def _is_match(value: object, pattern: re.Pattern[str]) -> bool:
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def resolve_tiers(catalog: object, config: RoutingConfig) -> dict[str, TierModel | None]:
+    """Choose each tier's model by family from the catalog that Codex reports.
+
+    A tier with no match uses the next tier up. ``None`` means that nothing at or above the tier
+    matched, so its lanes run on the unpinned agent.
+    """
+
+    entries = catalog.get("models") if isinstance(catalog, dict) else None
+    if not isinstance(entries, list):
+        raise OrchestratorError("LANE_CATALOG_INVALID", "The Codex model catalog has an unexpected shape.")
+    current = [
+        entry
+        for entry in entries
+        if isinstance(entry, dict)
+        and entry.get("visibility") == "list"
+        # An upgrade target marks a model that is being replaced.
+        and entry.get("upgrade") is None
+        and _is_match(entry.get("slug"), MODEL_PATTERN)
+        and _is_match(entry.get("default_reasoning_level"), LANE_PATTERN)
+        and type(entry.get("priority")) is int
+    ]
+    resolved: dict[str, TierModel | None] = {}
+    above: TierModel | None = None
+    for tier in reversed(config.tiers):
+        matches = [entry for entry in current if entry["slug"].rsplit("-", 1)[-1] in tier.families]
+        if matches:
+            best = min(matches, key=lambda entry: (entry["priority"], entry["slug"]))
+            levels = best.get("supported_reasoning_levels")
+            has_effort = isinstance(levels, list) and any(
+                isinstance(level, dict) and level.get("effort") == tier.reasoning_effort for level in levels
+            )
+            effort = tier.reasoning_effort if has_effort else best["default_reasoning_level"]
+            above = TierModel(best["slug"], effort, tier.name)
+        resolved[tier.name] = above
+    return {name: resolved[name] for name in TIER_NAMES}
+
+
+def tier_models_json(tiers: Mapping[str, TierModel | None]) -> bytes:
+    document = {
+        "schema_version": 1,
+        "resolved_at": _utc_now(),
+        "tiers": {name: None if item is None else asdict(item) for name, item in tiers.items()},
+    }
+    return (json.dumps(document, indent=2, sort_keys=True) + "\n").encode("ascii")
+
+
+def load_tier_models(root: Path) -> dict[str, TierModel | None]:
+    """Read the models saved by ``configure_codex.py --refresh-models``."""
+
+    invalid = OrchestratorError("LANE_MODELS_INVALID", "The saved lane models do not match their schema.")
+    raw = secure_read_text(root / STATE_DIRECTORY / MODELS_NAME, max_bytes=MAX_CONFIG_BYTES)
+    try:
+        document = json.loads(raw)
+    except ValueError as exc:
+        raise invalid from exc
+    if (
+        not isinstance(document, dict)
+        or set(document) != {"schema_version", "resolved_at", "tiers"}
+        or document["schema_version"] != 1
+        or not isinstance(document["tiers"], dict)
+        or set(document["tiers"]) != set(TIER_NAMES)
+    ):
+        raise invalid
+    tiers: dict[str, TierModel | None] = {}
+    for name in TIER_NAMES:
+        entry = document["tiers"][name]
+        if entry is None:
+            tiers[name] = None
+        elif (
+            isinstance(entry, dict)
+            and set(entry) == {"model", "reasoning_effort", "resolved_from"}
+            and _is_match(entry["model"], MODEL_PATTERN)
+            and _is_match(entry["reasoning_effort"], LANE_PATTERN)
+            and entry["resolved_from"] in TIER_NAMES
+        ):
+            tiers[name] = TierModel(**entry)
+        else:
+            raise invalid
+    return tiers
+
+
+def agent_file(lane: str, tier: str | None = None) -> Path:
+    """Return the rendered Codex agent file for a lane, or for one of its tiers."""
+
+    name = lane if tier is None else f"{lane}_{tier}"
+    return AGENTS_DIRECTORY / f"{name.replace('_', '-')}.toml"
+
+
+def _agent_is_rendered(root: Path, lane: str, tier: str, expected: TierModel) -> bool:
+    try:
+        agent = tomllib.loads(secure_read_text(root / agent_file(lane, tier)))
+    except (OrchestratorError, tomllib.TOMLDecodeError):
+        return False
+    return (
+        agent.get("name") == f"{lane}_{tier}"
+        and agent.get("model") == expected.model
+        and agent.get("model_reasoning_effort") == expected.reasoning_effort
+    )
+
+
 # --- State and the move-up rule --------------------------------------------------------------------
 
 
@@ -338,7 +456,7 @@ def decide(
             return Decision(HELD, "BASELINE_CRITICAL")
         if _rejects(outputs) >= config.window_rejects:
             return Decision(HELD, "BASELINE_REJECTS")
-        return Decision()
+        return Decision(TIER_NAMES[0], "BASELINE_COMPLETE")
     if state.name not in TIER_NAMES:
         return Decision()
     reason = _trip_reason(state, config)
@@ -547,11 +665,79 @@ def _baseline_summary(state: LaneState, config: RoutingConfig) -> dict[str, Any]
     }
 
 
-def _alerts(state: LaneState, config: RoutingConfig) -> list[str]:
+def _alerts(state: LaneState, config: RoutingConfig, tier_models: Mapping[str, str | None]) -> list[str]:
     if state.name == HELD:
         return ["LANE_HELD"]
-    alert = decide(state, config, {}).alert
+    alert = decide(state, config, tier_models).alert
     return [alert] if alert else []
+
+
+def _saved_tiers(root: Path) -> dict[str, TierModel | None]:
+    """Return the saved tier models, or nothing when they are missing or unreadable."""
+
+    try:
+        return load_tier_models(root)
+    except OrchestratorError:
+        return {}
+
+
+def _model_names(tiers: Mapping[str, TierModel | None]) -> dict[str, str | None]:
+    return {name: None if item is None else item.model for name, item in tiers.items()}
+
+
+@dataclass(frozen=True)
+class Selection:
+    tier: str
+    agent_name: str
+    expected_model: str | None = None
+    warnings: tuple[str, ...] = ()
+
+
+def _select_agent(
+    root: Path,
+    lane: str,
+    state: LaneState,
+    config: RoutingConfig,
+    tiers: Mapping[str, TierModel | None],
+) -> Selection:
+    """Name the agent for the next output. Any doubt falls back to the main session's model."""
+
+    if state.name == BASELINE and len(baseline_outputs(state)) < config.baseline_outputs:
+        return Selection(BASELINE, lane)
+    if state.name not in TIER_NAMES:
+        return Selection(MAIN, lane)
+    if state.name in tiers and tiers[state.name] is None:
+        return Selection(MAIN, lane, warnings=("TIER_UNRESOLVED",))
+    expected = tiers.get(state.name)
+    if expected is None or not _agent_is_rendered(root, lane, state.name, expected):
+        return Selection(MAIN, lane, warnings=("LANE_CONFIG_STALE",))
+    return Selection(state.name, f"{lane}_{state.name}", expected.model)
+
+
+def _apply_rule(
+    connection: sqlite3.Connection,
+    lane: str,
+    state: LaneState,
+    config: RoutingConfig,
+    tier_models: Mapping[str, str | None],
+    assignment_id: str | None = None,
+) -> tuple[LaneState, dict[str, Any] | None]:
+    """Record the move that the rule calls for, if any."""
+
+    decision = decide(state, config, tier_models)
+    if decision.to_state is None:
+        return state, None
+    _append_event(
+        connection,
+        lane,
+        EVENT_MOVED,
+        from_tier=state.name,
+        to_tier=decision.to_state,
+        reason=decision.reason,
+        assignment_id=assignment_id,
+    )
+    moved = {"from": state.name, "to": decision.to_state, "reason": decision.reason}
+    return _replay(connection, lane), moved
 
 
 def lane_open(root: Path, *, lane: str) -> dict[str, Any]:
@@ -559,6 +745,7 @@ def lane_open(root: Path, *, lane: str) -> dict[str, Any]:
 
     config = load_routing_config(root)
     critical_reasons = config.critical_reasons(lane)
+    tiers = _saved_tiers(root)
     assignment_id = f"lane-{secrets.token_hex(8)}"
     with _transaction(root) as connection:
         if _open_assignment(connection, lane) is not None:
@@ -568,25 +755,37 @@ def lane_open(root: Path, *, lane: str) -> dict[str, Any]:
                 "use ABANDONED if it never finished.",
             )
         state = _replay(connection, lane)
-        in_baseline = state.name == BASELINE and len(baseline_outputs(state)) < config.baseline_outputs
-        tier = BASELINE if in_baseline else MAIN
+        moved = None
+        if state.name == BASELINE:
+            # A baseline that finished before routing was installed graduates here.
+            state, moved = _apply_rule(connection, lane, state, config, _model_names(tiers))
+        selected = _select_agent(root, lane, state, config, tiers)
         connection.execute(
             "INSERT INTO assignments (assignment_id, lane, tier, agent_name, expected_model, opened_at)"
             " VALUES (?, ?, ?, ?, ?, ?)",
-            (assignment_id, lane, tier, lane, None, _utc_now()),
+            (
+                assignment_id,
+                lane,
+                selected.tier,
+                selected.agent_name,
+                selected.expected_model,
+                _utc_now(),
+            ),
         )
     return {
         "ok": True,
         "assignment_id": assignment_id,
         "lane": lane,
         "state": state.name,
-        "tier": tier,
-        "agent_name": lane,
-        "expected_model": None,
+        "tier": selected.tier,
+        "agent_name": selected.agent_name,
+        "expected_model": selected.expected_model,
+        "moved": moved,
         "critical_reasons": list(critical_reasons),
         "ordinary_reasons": list(ORDINARY_REJECT_REASONS),
         "baseline": _baseline_summary(state, config),
-        "alerts": _alerts(state, config),
+        "warnings": list(selected.warnings),
+        "alerts": _alerts(state, config, _model_names(tiers)),
     }
 
 
@@ -632,6 +831,7 @@ def lane_close(
     config = load_routing_config(root)
     if disposition not in DISPOSITIONS:
         raise OrchestratorError("LANE_DISPOSITION_INVALID", "The disposition is not supported.")
+    tier_models = _model_names(_saved_tiers(root))
     with _transaction(root) as connection:
         assignment = _assignment(connection, assignment_id)
         lane = assignment["lane"]
@@ -661,21 +861,9 @@ def lane_close(
             reason=CRITICAL_MARK if critical else disposition,
             assignment_id=assignment_id,
         )
-        state = _replay(connection, lane)
-        decision = decide(state, config, {})
-        moved = None
-        if decision.to_state is not None:
-            moved = {"from": state.name, "to": decision.to_state, "reason": decision.reason}
-            _append_event(
-                connection,
-                lane,
-                EVENT_MOVED,
-                from_tier=state.name,
-                to_tier=decision.to_state,
-                reason=decision.reason,
-                assignment_id=assignment_id,
-            )
-            state = _replay(connection, lane)
+        state, moved = _apply_rule(
+            connection, lane, _replay(connection, lane), config, tier_models, assignment_id
+        )
         requests = _requests_for(connection, assignment)
         tracking = _tracking(_assignment(connection, assignment_id), requests)
     return {
@@ -690,7 +878,7 @@ def lane_close(
         "moved": moved,
         "next_state": state.name,
         "baseline": _baseline_summary(state, config),
-        "alerts": _alerts(state, config),
+        "alerts": _alerts(state, config, tier_models),
     }
 
 
@@ -821,6 +1009,7 @@ def lane_report(root: Path, *, lane: str | None = None) -> dict[str, Any]:
 
     config = load_routing_config(root)
     rates = load_rates(root)
+    tiers = _saved_tiers(root)
     if lane is not None:
         config.critical_reasons(lane)
     lanes: dict[str, Any] = {}
@@ -837,7 +1026,7 @@ def lane_report(root: Path, *, lane: str | None = None) -> dict[str, Any]:
             pending = _open_assignment(connection, name)
             lanes[name] = {
                 "state": state.name,
-                "alerts": _alerts(state, config),
+                "alerts": _alerts(state, config, _model_names(tiers)),
                 "baseline": _baseline_summary(state, config),
                 "window": None if window is None else {"outputs": len(window), "rejected": _rejects(window)},
                 "open_assignment": None
@@ -862,6 +1051,7 @@ def lane_report(root: Path, *, lane: str | None = None) -> dict[str, Any]:
             spend.setdefault((row["agent_type"], row["model"]), []).append(row)
     return {
         "ok": True,
+        "tier_models": {name: None if item is None else asdict(item) for name, item in tiers.items()},
         "lanes": lanes,
         "spend_by_agent": [
             {

@@ -240,7 +240,7 @@ Maintain these logical functions. They may be separate agents when capacity perm
 
 ### Metered lanes: `registry_curator` and `capacity_bottleneck_optimizer`
 
-These two lanes are measured so their cost and usefulness are known. Run each assignment in this order:
+These two lanes may run on a smaller model, and they are measured so their cost and usefulness are known. Run each assignment in this order:
 
 1. `python3 -m project_glacier_orchestrator lane-open --lane <lane>`. Spawn exactly the returned `agent_name`, as a fresh agent, without copying this task's history (`fork_turns = "none"`), so the recorded cost is the lane's own. Put anything it needs, such as the latest broker-reported numbers, in its task message.
 2. Review the output with the checks below.
@@ -252,7 +252,7 @@ Acceptance checks:
 - **Capacity:** compare its budget figures with the latest broker-reported numbers. A mismatch is critical: reject with `WRONG_BUDGET`.
 - **Either:** invented evidence is `FABRICATED_EVIDENCE`, and any action outside the role is `FORBIDDEN_ACTION`. Both are critical.
 
-Tell the user about any value in `alerts`, and about `UNTRACKED` or `MODEL_MISMATCH` in `tracking`. When you validate a finding, run `lane-link-finding` only if an accepted lane output directly led to that experiment. Few links are expected for these lanes.
+Tell the user about any value in `alerts` or `warnings`, and about `UNTRACKED` or `MODEL_MISMATCH` in `tracking`. When you validate a finding, run `lane-link-finding` only if an accepted lane output directly led to that experiment. Few links are expected for these lanes.
 
 When concurrency is scarce, preserve at least these separations: implementer versus judge, live operator versus post-hoc evaluator, and candidate advocate versus adversarial validator.
 

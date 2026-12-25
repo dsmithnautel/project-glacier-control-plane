@@ -116,6 +116,7 @@ class MoveUpRuleTests(unittest.TestCase):
             ("RRRAAAAAAA", lanes.HELD),
             ("CAAAAAAAAA", lanes.HELD),
             ("RRAAAAAAAXFXF", None),
+            ("RRAAAAAAAXFXFA", "small"),
         ):
             with self.subTest(pattern=pattern):
                 self.assertEqual(target, decision(pattern, lanes.BASELINE).to_state)
@@ -163,6 +164,7 @@ class LaneWorkspace(unittest.TestCase):
         reason: str | None = None,
         model: str = "gpt-6.2-sol",
         tracked: bool = True,
+        usage: dict[str, int] | None = None,
     ) -> dict:
         opened = lanes.lane_open(self.root, lane=lane)
         if tracked:
@@ -172,10 +174,34 @@ class LaneWorkspace(unittest.TestCase):
                 self.root,
                 {"hook_event_name": "SubagentStart", "agent_id": agent_id, "agent_type": opened["agent_name"]},
             )
-            self.request(agent_id, opened["agent_name"], opened["expected_model"] or model)
+            self.request(agent_id, opened["agent_name"], opened["expected_model"] or model, **(usage or {}))
         return lanes.lane_close(
             self.root, assignment_id=opened["assignment_id"], disposition=disposition, reason_code=reason
         )
+
+    def install_tiers(self, **models: str | None) -> None:
+        """Save tier models and matching agent files, as ``configure_codex.py --refresh-models`` does."""
+
+        tiers = {
+            name: None if model is None else lanes.TierModel(model, "high", name)
+            for name, model in {**MODELS, **models}.items()
+        }
+        state_directory = self.root / lanes.STATE_DIRECTORY
+        state_directory.mkdir(mode=0o700, exist_ok=True)
+        (state_directory / lanes.MODELS_NAME).write_bytes(lanes.tier_models_json(tiers))
+        (self.root / lanes.AGENTS_DIRECTORY).mkdir(parents=True, exist_ok=True)
+        for lane in (CURATOR, CAPACITY):
+            for name, item in tiers.items():
+                if item is not None:
+                    (self.root / lanes.agent_file(lane, name)).write_text(
+                        f'name = "{lane}_{name}"\nmodel = "{item.model}"\nmodel_reasoning_effort = "high"\n',
+                        encoding="utf-8",
+                    )
+
+    def finish_baseline(self, lane: str = CURATOR) -> dict:
+        for _ in range(9):
+            self.run_output(lane=lane)
+        return self.run_output(lane=lane)
 
     def state(self, lane: str = CURATOR) -> str:
         return lanes.lane_report(self.root, lane=lane)["lanes"][lane]["state"]
@@ -307,6 +333,103 @@ class LaneCommandTests(LaneWorkspace):
         self.assertEqual((2, "LANE_UNKNOWN"), (code, failed["error"]["code"]))
 
 
+class LaneRoutingTests(LaneWorkspace):
+    def test_baseline_runs_once_then_the_lane_climbs_and_stays_at_the_top(self) -> None:
+        self.install_tiers()
+        self.assertEqual(
+            {"from": "BASELINE", "to": "small", "reason": "BASELINE_COMPLETE"}, self.finish_baseline()["moved"]
+        )
+        opened = lanes.lane_open(self.root, lane=CURATOR)
+        self.assertEqual((f"{CURATOR}_small", "model-s"), (opened["agent_name"], opened["expected_model"]))
+        lanes.lane_close(self.root, assignment_id=opened["assignment_id"], disposition="ACCEPTED")
+
+        moves = [self.run_output("REJECTED")["moved"] for _ in range(3)]
+        self.assertEqual([None, None, {"from": "small", "to": "medium", "reason": "REJECT_WINDOW"}], moves)
+        closed = self.run_output("REJECTED", reason="WRONG_DROP")
+        self.assertEqual({"from": "medium", "to": "large", "reason": "CRITICAL"}, closed["moved"])
+        closed = self.run_output("REJECTED", reason="WRONG_DROP")
+        self.assertEqual(
+            (None, "large", ["TOP_TIER_FAILING"]), (closed["moved"], closed["next_state"], closed["alerts"])
+        )
+        opened = lanes.lane_open(self.root, lane=CURATOR)
+        self.assertEqual((f"{CURATOR}_large", ["TOP_TIER_FAILING"]), (opened["agent_name"], opened["alerts"]))
+
+        report = lanes.lane_report(self.root)["lanes"][CURATOR]
+        self.assertEqual(["BASELINE", "small", "medium", "large"], list(report["tiers"]))
+        self.assertEqual(
+            ["BASELINE_COMPLETE", "REJECT_WINDOW", "CRITICAL"], [move["reason"] for move in report["moves"]]
+        )
+
+    def test_only_lane_set_moves_a_lane_down(self) -> None:
+        order = [lanes.BASELINE, *lanes.TIER_NAMES]
+        self.install_tiers()
+        self.finish_baseline()
+        generator = random.Random(3)
+        level = order.index("small")
+        for _ in range(60):
+            verdict = generator.choices(lanes.DISPOSITIONS, weights=(70, 20, 5, 5))[0]
+            now = order.index(self.run_output(verdict)["next_state"])
+            self.assertGreaterEqual(now, level)
+            level = now
+        self.assertEqual("large", order[level])
+        lanes.lane_set(self.root, lane=CURATOR, tier="small", user_authorized=True)
+        self.assertEqual(f"{CURATOR}_small", lanes.lane_open(self.root, lane=CURATOR)["agent_name"])
+
+    def test_baseline_finished_before_routing_existed_graduates_on_open(self) -> None:
+        self.finish_baseline()
+        connection = sqlite3.connect(self.database)
+        with connection:
+            connection.execute("DELETE FROM events WHERE type = 'MOVED'")
+        connection.close()
+        self.install_tiers()
+        opened = lanes.lane_open(self.root, lane=CURATOR)
+        self.assertEqual("BASELINE_COMPLETE", opened["moved"]["reason"])
+        self.assertEqual(f"{CURATOR}_small", opened["agent_name"])
+
+    def test_unready_tier_runs_on_the_main_model_and_says_so(self) -> None:
+        self.finish_baseline()
+
+        def opens_with(*warnings: str) -> str:
+            opened = lanes.lane_open(self.root, lane=CURATOR)
+            self.assertEqual(list(warnings), opened["warnings"])
+            # Verdicts on the fallback agent say nothing about the tier, so they never move it.
+            closed = lanes.lane_close(
+                self.root, assignment_id=opened["assignment_id"], disposition="REJECTED", reason_code="WRONG_DROP"
+            )
+            if warnings:
+                self.assertEqual((None, "small"), (closed["moved"], closed["next_state"]))
+            return opened["agent_name"]
+
+        self.assertEqual(CURATOR, opens_with("LANE_CONFIG_STALE"))
+        self.install_tiers()
+        agent = self.root / lanes.agent_file(CURATOR, "small")
+        rendered = agent.read_text(encoding="utf-8")
+        for stale in (rendered.replace("model-s", "older"), rendered.replace("high", "low"), "not = [toml"):
+            agent.write_text(stale, encoding="utf-8")
+            self.assertEqual(CURATOR, opens_with("LANE_CONFIG_STALE"))
+        agent.unlink()
+        self.assertEqual(CURATOR, opens_with("LANE_CONFIG_STALE"))
+        (self.root / lanes.STATE_DIRECTORY / lanes.MODELS_NAME).write_text("{}", encoding="utf-8")
+        self.assertEqual(CURATOR, opens_with("LANE_CONFIG_STALE"))
+        self.install_tiers(small=None)
+        self.assertEqual(CURATOR, opens_with("TIER_UNRESOLVED"))
+        self.install_tiers()
+        self.assertEqual(f"{CURATOR}_small", opens_with())
+
+    def test_running_on_the_wrong_model_is_reported(self) -> None:
+        self.install_tiers()
+        self.finish_baseline()
+        opened = lanes.lane_open(self.root, lane=CURATOR)
+        lanes.record_hook_event(
+            self.root,
+            {"hook_event_name": "SubagentStart", "agent_id": "a", "agent_type": opened["agent_name"]},
+        )
+        self.request("a", opened["agent_name"], "model-l")
+        closed = lanes.lane_close(self.root, assignment_id=opened["assignment_id"], disposition="ACCEPTED")
+        self.assertEqual("MODEL_MISMATCH", closed["tracking"])
+        self.assertEqual(1, lanes.lane_report(self.root)["lanes"][CURATOR]["tiers"]["small"]["model_mismatches"])
+
+
 class LaneReportTests(LaneWorkspace):
     def test_cost_uses_published_rates_and_counts_rejected_work(self) -> None:
         self.run_output()
@@ -342,17 +465,24 @@ class LaneReportTests(LaneWorkspace):
         self.assertEqual({"root", "research_scout"}, set(spend))
         self.assertEqual("0.065500000", spend["root"]["credits"])
 
-    def test_rates_never_change_a_decision(self) -> None:
-        def play(root: Path) -> list[str]:
+    def test_rates_and_token_counts_never_change_a_decision(self) -> None:
+        verdicts = ["ACCEPTED"] * 10 + ["REJECTED", "ACCEPTED"] * 8
+
+        def play(root: Path, scale: int) -> list[str]:
             self.root = root
-            return [self.run_output(verdict)["next_state"] for verdict in ["REJECTED"] * 3 + ["ACCEPTED"] * 8]
+            self.install_tiers()
+            return [
+                self.run_output(verdict, usage={"input_tokens": scale * 1000, "output_tokens": scale})["next_state"]
+                for verdict in verdicts
+            ]
 
         expensive = self.root / "copy"
         shutil.copytree(self.root / "config", expensive / "config")
         rates = expensive / "config/lane_rates.toml"
         rates.write_text(rates.read_text(encoding="utf-8").replace("0\n", "0000\n"), encoding="utf-8")
-        first = play(self.root)
-        self.assertEqual(first, play(expensive))
+        first = play(self.root, 1)
+        self.assertEqual({"BASELINE", "small", "medium", "large"}, set(first))
+        self.assertEqual(first, play(expensive, 5000))
         rates.unlink()
         lanes.lane_open(expensive, lane=CURATOR)
 
@@ -371,7 +501,11 @@ class LaneReportTests(LaneWorkspace):
                 self.assert_error("LANE_ROUTING_INVALID", lanes.lane_open, self.root, lane=CURATOR)
 
     def test_no_model_name_in_routing_logic(self) -> None:
-        for relative in ("project_glacier_orchestrator/lanes.py", "config/lane_routing.toml"):
+        for relative in (
+            "project_glacier_orchestrator/lanes.py",
+            "config/lane_routing.toml",
+            "scripts/configure_codex.py",
+        ):
             self.assertNotIn("gpt-", (REPOSITORY_ROOT / relative).read_text(encoding="utf-8"))
 
 

@@ -191,17 +191,19 @@ authorize creation or reuse of the isolated projectless offline worker. The base
 remains authoritative for every live, safety, delivery, adjudication, submission, reset, and
 checkpoint decision.
 
-## Lane metering
+## Lane routing and metering
 
-The registry curator and capacity lanes record what they cost and how much of their output is used.
-See the current numbers with:
+The registry curator and capacity lanes run on a smaller model after a one-time baseline, and move to
+a stronger one by themselves when their output is rejected too often. Set up the tiers, then see what
+each lane costs and how much of its output is used:
 
 ```bash
+python3 scripts/configure_codex.py --refresh-models
 python3 -m project_glacier_orchestrator lane-report
 ```
 
 Token counts come from two Codex hooks that you must trust once. See
-[operations](docs/OPERATIONS.md#lane-metering).
+[operations](docs/OPERATIONS.md#lane-routing-and-metering).
 
 ## Validation
 
