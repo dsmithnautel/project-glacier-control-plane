@@ -13,6 +13,7 @@ import errno
 import os
 import re
 import secrets
+import shlex
 import stat
 import subprocess
 import sys
@@ -47,6 +48,10 @@ RENDER_SPECS: Final[tuple[RenderSpec, ...]] = (
     RenderSpec(
         Path("config/codex/agents/mcp-interface-reliability.toml.template"),
         Path(".codex/agents/mcp-interface-reliability.toml"),
+    ),
+    RenderSpec(
+        Path("config/codex/agents/registry-curator.toml.template"),
+        Path(".codex/agents/registry-curator.toml"),
     ),
 )
 
@@ -104,8 +109,8 @@ def discover_repo_root(explicit: Path | None = None) -> Path:
     )
 
 
-def _toml_string_contents(value: Path) -> str:
-    """Escape a path for insertion inside a TOML basic string."""
+def _toml_string_contents(value: Path | str) -> str:
+    """Escape a path or command for insertion inside a TOML basic string."""
 
     escaped: list[str] = []
     named_escapes = {
@@ -138,7 +143,7 @@ def _toml_string_contents(value: Path) -> str:
 def _render_template(
     template_path: Path,
     template: str,
-    replacements: dict[str, Path],
+    replacements: dict[str, Path | str],
 ) -> bytes:
     """Render one UTF-8 template and reject unresolved placeholder tokens."""
 
@@ -666,10 +671,15 @@ def configure(
             mcp_bin_fd,
         )
 
-        replacements = {
+        replacements: dict[str, Path | str] = {
             "{{MCP_PYTHON}}": mcp_python,
             "{{MCP_ROOT}}": mcp_root,
             "{{STATE_DIR}}": state_dir,
+            # Codex runs hook commands through a shell, so quote for the shell first. Rendering
+            # then escapes the whole command for TOML.
+            "{{LANE_HOOK_COMMAND}}": shlex.join(
+                (os.fspath(mcp_python), "-I", os.fspath(repo_root / "scripts/lane_usage_hook.py"))
+            ),
         }
         rendered = [
             (

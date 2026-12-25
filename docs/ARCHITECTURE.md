@@ -34,6 +34,22 @@ Neither overlay can weaken the master prompt.
 It emits declarative Codex task actions. It does not execute those actions and has no challenge or
 network transport.
 
+### Lane metering
+
+`project_glacier_orchestrator/lanes.py` measures the registry curator and capacity lanes. R0 opens
+an assignment, spawns the agent it names, and closes the assignment with a verdict. A Codex hook,
+`scripts/lane_usage_hook.py`, records token counts for every model request in between.
+
+- **State is replayed, never stored.** The current state comes from an append-only event log.
+- **Only verdicts drive moves.** Token counts, rates, and yield are for reporting. A small model is
+  so much cheaper that yield would still favor it when most of its work is rejected.
+- **Moves go up only.** Each lane first runs a one-time baseline of 10 counted outputs on the main
+  session's model. A baseline with 3 rejects or a critical error leaves the lane `HELD` for the user.
+- **One open assignment per lane.** That is how the hook knows which assignment an agent belongs to.
+
+The policy is in `config/lane_routing.toml` and the published credit rates in
+`config/lane_rates.toml`.
+
 ### MCP broker
 
 `mcp_server/` is a local STDIO process exposing seven narrow tools. It validates the exact target
@@ -59,8 +75,8 @@ tools. It cannot communicate directly with another root.
 Two kinds of state deliberately coexist:
 
 1. **Versioned reusable source**: prompts, code, tests, schemas, templates, and config templates.
-2. **Ignored canonical runtime state**: checkpoint, experiment artifacts, outbox, broker database,
-   generated machine paths, and any delivery or receipt metadata.
+2. **Ignored canonical runtime state**: checkpoint, experiment artifacts, outbox, lane metrics, broker
+   database, generated machine paths, and any delivery or receipt metadata.
 
 The neutral initializer creates the second category with
 `checkpoint_reconciliation_required = true`. “No local case” is not treated as proof that the

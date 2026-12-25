@@ -56,7 +56,44 @@ For multi-root pilot mode, the user must explicitly request the mode and explici
 creation or reuse of the projectless worker. R0 then follows the repo-local skill and protocol
 overlay. No ordinary request should create a second task.
 
+## Lane metering
+
+After upgrading an existing workspace, review the difference, run
+`python3 scripts/configure_codex.py --force`, trust the two new hooks when Codex asks, and start a
+new task. Codex skips untrusted hooks without saying so.
+
+```bash
+python3 -m project_glacier_orchestrator lane-report
+```
+
+The report shows each lane's state, its accepted and rejected outputs, tokens, credits per accepted
+output, and every move with its reason. `spend_by_agent` covers all agents, including the root.
+
+To send a lane back to the main session's model, or to rerun its baseline, the user must ask for it:
+
+```bash
+python3 -m project_glacier_orchestrator lane-set --lane registry_curator --tier main --user-authorized
+python3 -m project_glacier_orchestrator lane-set --lane registry_curator --tier baseline --user-authorized
+```
+
 ## Common safe recovery actions
+
+### Lane output is `UNTRACKED`
+
+No token counts arrived for that output. The usual cause is that the hooks are not trusted in Codex,
+or that the running task started before they were added. Trust them and start a new task. If it
+continues, confirm that the agent spawned was exactly the one `lane-open` named. Verdicts still count
+while tracking is off; only cost is missing.
+
+### Lane is `HELD`
+
+The baseline had at least 3 rejects or a critical error on the main session's model, so the lane's
+prompt or inputs are the likely problem. Fix them, then ask for a new baseline with `lane-set`.
+
+### Lane assignment was never closed
+
+`lane-report` lists it under `open_assignment`. Close it with its real verdict, or with `ABANDONED`
+if the agent never finished.
 
 ### Generated config differs
 

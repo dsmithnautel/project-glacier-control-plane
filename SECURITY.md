@@ -79,6 +79,11 @@ or tenancy identifiers could be committed. Run it immediately before every commi
 Ignoring a file is not permission to share it through another channel. The local broker journal
 contains operational metadata even though it intentionally omits message bodies and credentials.
 
+The lane usage hook receives session metadata from Codex, such as paths, error text, and the
+last assistant message. It copies an explicit allowlist only: request and agent IDs, agent type,
+model, status, kind, and token counts. It must never store prompts, replies, error text, paths, or
+broker case IDs. Its database is mode `0600` inside the ignored `.project-glacier-orchestrator/`.
+
 ## Dependencies and live tests
 
 Install the MCP environment from `mcp_server/uv.lock`. Review dependency changes and retain the

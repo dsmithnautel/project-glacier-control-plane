@@ -1,0 +1,28 @@
+# Which subagent lanes are metered, and when a lane moves to a stronger model.
+# Tiers name model families, never model versions. Order is weakest first.
+schema_version = 1
+baseline_outputs = 10
+window_outputs = 10
+window_rejects = 3
+
+[[tiers]]
+name = "small"
+families = ["luna", "mini", "nano"]
+reasoning_effort = "high"
+
+[[tiers]]
+name = "medium"
+families = ["terra"]
+reasoning_effort = "high"
+
+[[tiers]]
+name = "large"
+families = ["sol"]
+reasoning_effort = "high"
+
+# One output rejected for a critical reason moves the lane up at once.
+[lanes.registry_curator]
+critical_reasons = ["WRONG_DROP", "FABRICATED_EVIDENCE", "FORBIDDEN_ACTION"]
+
+[lanes.capacity_bottleneck_optimizer]
+critical_reasons = ["WRONG_BUDGET", "FABRICATED_EVIDENCE", "FORBIDDEN_ACTION"]

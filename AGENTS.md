@@ -40,6 +40,7 @@ When the user asks to run, resume, or orchestrate Project Glacier:
    read-only forecasting to `capacity_bottleneck_optimizer`. It may identify and propose fixes for
    submission, latency, concurrency, token, context, and workflow bottlenecks, but it must not
    silently change configuration, quotas, challenge state, safety gates, or adjudication rules.
+   Lane tier moves under rule 13 come from the deterministic helper, never from this agent.
 9. In multi-root pilot mode, this Project Glacier task is R0, the sole live operator and canonical
    writer. Create at most one offline research root during the pilot, with task target exactly
    `projectless`; never fork R0 or create a same-project worker. R0 alone calls the Codex app task
@@ -74,6 +75,11 @@ When the user asks to run, resume, or orchestrate Project Glacier:
     Retry an unknown or rejected non-create task action only when exact evidence proves
     nondelivery and task inactivity, preserving the identical outbox ID and payload. Never retry or
     requeue ambiguous task creation.
+13. Before spawning the registry curator or capacity optimizer, run `lane-open` and spawn exactly
+    the agent it names. Use a fresh agent for each assignment. After reviewing the output, run
+    `lane-close` with an honest disposition. Lane moves to a stronger model are automatic under the
+    owner's standing rule. Moving down, or rerunning a baseline, requires the user's explicit
+    request.
 
 Opening this workspace alone is not a request to begin live challenge experiments. Wait until the
 user explicitly asks to run or resume Project Glacier.

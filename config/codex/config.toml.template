@@ -5,6 +5,13 @@ max_depth = 1
 [features]
 multi_agent = true
 
+# Lane metering. Both hooks store token counts only, and Codex runs them only after you trust them.
+[[hooks.SubagentStart]]
+hooks = [{ type = "command", command = "{{LANE_HOOK_COMMAND}}", timeout = 5 }]
+
+[[hooks.PostModelRequest]]
+hooks = [{ type = "command", command = "{{LANE_HOOK_COMMAND}}", timeout = 5 }]
+
 [mcp_servers.project_glacier]
 command = "{{MCP_PYTHON}}"
 args = ["-m", "project_glacier_mcp.server"]

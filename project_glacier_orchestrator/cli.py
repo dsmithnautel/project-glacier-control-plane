@@ -11,6 +11,15 @@ from typing import Any
 from .canonical import MAX_PACKET_BYTES, strict_json_loads
 from .checkpoint import secure_read_text
 from .errors import OrchestratorError
+from .lanes import (
+    DISPOSITIONS,
+    SETTABLE_STATES,
+    lane_close,
+    lane_link_finding,
+    lane_open,
+    lane_report,
+    lane_set,
+)
 from .protocol import ACK_DISPOSITIONS, STOP_REASONS
 from .workflow import Coordinator, Transition
 
@@ -164,7 +173,50 @@ def build_parser() -> argparse.ArgumentParser:
         help="Attest exact task evidence when changing an UNKNOWN or REJECTED outcome.",
     )
 
+    lane_opened = commands.add_parser("lane-open", help="Open one metered lane assignment and name the agent to spawn.")
+    lane_opened.add_argument("--lane", required=True)
+
+    lane_closed = commands.add_parser("lane-close", help="Record R0's verdict on one lane output after reviewing it.")
+    lane_closed.add_argument("--assignment-id", required=True)
+    lane_closed.add_argument("--disposition", choices=DISPOSITIONS, required=True)
+    lane_closed.add_argument("--reason-code", help="Reject reason; lane-open lists the accepted codes.")
+
+    lane_linked = commands.add_parser(
+        "lane-link-finding",
+        help="Link a validated finding to the accepted lane output that directly led to its experiment.",
+    )
+    lane_linked.add_argument("--assignment-id", required=True)
+    lane_linked.add_argument("--finding-id", required=True, help="Local finding or experiment ID, never a case ID.")
+
+    lane_setting = commands.add_parser("lane-set", help="Override a lane's tier at the user's explicit request.")
+    lane_setting.add_argument("--lane", required=True)
+    lane_setting.add_argument("--tier", choices=tuple(SETTABLE_STATES), required=True)
+    lane_setting.add_argument("--user-authorized", action="store_true", required=True)
+
+    lane_reporting = commands.add_parser("lane-report", help="Show each lane's state, yield, cost, and moves.")
+    lane_reporting.add_argument("--lane")
+
     return parser
+
+
+def _dispatch_lane(args: argparse.Namespace) -> dict[str, Any]:
+    root = Path(args.workspace).resolve(strict=True)
+    if args.command == "lane-open":
+        return lane_open(root, lane=args.lane)
+    if args.command == "lane-close":
+        return lane_close(
+            root,
+            assignment_id=args.assignment_id,
+            disposition=args.disposition,
+            reason_code=args.reason_code,
+        )
+    if args.command == "lane-link-finding":
+        return lane_link_finding(root, assignment_id=args.assignment_id, finding_id=args.finding_id)
+    if args.command == "lane-set":
+        return lane_set(root, lane=args.lane, tier=args.tier, user_authorized=args.user_authorized)
+    if args.command == "lane-report":
+        return lane_report(root, lane=args.lane)
+    raise OrchestratorError("COMMAND_UNSUPPORTED", "The requested command is unsupported.")
 
 
 def _transition(value: Transition) -> dict[str, Any]:
@@ -172,6 +224,8 @@ def _transition(value: Transition) -> dict[str, Any]:
 
 
 def dispatch(args: argparse.Namespace) -> dict[str, Any]:
+    if args.command.startswith("lane-"):
+        return _dispatch_lane(args)
     coordinator = Coordinator(Path(args.workspace))
     command = args.command
     if command == "doctor":
